@@ -16,7 +16,7 @@ from qiskit_mps_initializer.datatypes import QuantumState
 # Save folder
 # ==================================================
 
-save_dir = "quimb_schmidt_target_chi_9q"
+save_dir = "squarewave_quimb_schmidt_target_chi_9q"
 os.makedirs(save_dir, exist_ok=True)
 
 print("Plots will be saved in:", os.path.abspath(save_dir))
@@ -34,14 +34,14 @@ layer_list = range(0, 21)   # only 1 to 10 layers
 quimb_cutoff = 1e-16
 plot_floor = 1e-18
 
-T = 10e-6
-lam = 630e-9
+T = 16e-6          # spatial window
+lam = 630e-9       # wavelength
 n_refr = 1.0
 
-d0 = 0.0
-h = 200e-9
-sigma = 1e-6
-x0 = 0.0
+Lambda = 2e-6      # square wave period
+duty = 0.50        # duty cycle
+d0 = 0.0           # baseline thickness
+h = 200e-9         # pulse height
 
 
 # ==================================================
@@ -57,35 +57,70 @@ def save_and_show(filename):
     plt.close()
 
 
-def spatial_grid(T, Nx):
-    return np.linspace(-T / 2, T / 2, Nx, endpoint=False)
+import numpy as np
+import matplotlib.pyplot as plt
+
+from qiskit import QuantumCircuit, transpile
+from qiskit_aer import AerSimulator
+from qiskit_mps_initializer.datatypes import QuantumState
+from qiskit.quantum_info import state_fidelity
 
 
-def gaussian_thickness_profile(x, d0, h, sigma, x0=0.0):
-    return d0 + h * np.exp(-((x - x0) ** 2) / (2 * sigma ** 2))
+# -----------------------------
+# Spatial grid: linspace, symmetric
+# -----------------------------
+def spatial_grid(L, Nx):
+
+    return np.linspace(-L / 2, L / 2, Nx, endpoint=True)
 
 
-def phase_signal(d, n, lam):
+# -----------------------------
+# Square wave thickness profile: sharp symmetric pulses
+# -----------------------------
+def thickness_profile_sharp_symmetric(x, Lambda, duty, d0, h):
+
+    phase = (x % Lambda) / Lambda
+
+    center = duty / 2
+    u = phase - center
+    u = (u + 0.5) % 1.0 - 0.5
+
+    halfwidth = duty / 2
+
+    pulse = (np.abs(u) < halfwidth).astype(float)
+
+    return d0 + h * pulse
+
+
+# -----------------------------
+# Convert thickness to phase signal
+# -----------------------------
+def phase_signal(d, n_refr, lam):
     k0 = 2 * np.pi / lam
-    return n * k0 * d
+    return n_refr * k0 * d
 
 
+# -----------------------------
+# Convert phase signal to quantum state amplitudes
+# -----------------------------
 def phi_from_f(f):
-    f = np.asarray(f, dtype=float)
-
-    if np.any(f < 0):
-        raise ValueError("f must be non-negative.")
-
     alpha = np.sum(f)
 
     if alpha <= 0:
-        raise ValueError("alpha=sum(f) must be positive.")
+        raise ValueError(
+            "alpha is zero or negative. Your signal cannot be converted "
+            "to amplitudes using sqrt(f / alpha)."
+        )
 
-    psi = np.sqrt(f / alpha)
-    psi = psi.astype(complex)
-    psi = psi / np.linalg.norm(psi)
+    if np.any(f < 0):
+        raise ValueError(
+            "f contains negative values. Use a non-negative thickness "
+            "profile (e.g. thickness_profile_sharp_symmetric with d0 >= 0)."
+        )
 
-    return psi, alpha
+    phi = np.sqrt(f / alpha)
+
+    return phi, alpha
 
 
 def dense_state_to_quimb_mps(psi, n_qubits, cutoff=1e-16, max_bond=None):
@@ -117,13 +152,8 @@ def quimb_bond_report(qmps):
 
 
 def quimb_schmidt_values(qmps, cut, cutoff=1e-16):
-    
-   
-    
-
 
     qmps = qmps.copy()
-    
 
     # Quimb returns the Schmidt values across the bond.
     s = qmps.schmidt_values(cut)
@@ -151,21 +181,21 @@ def pad_to_length(arr, length):
 # Build target psi
 
 
-print("\nBuilding Gaussian target state")
+print("\nBuilding square-wave target state")
 
 x = spatial_grid(T, Nx)
 
-d = gaussian_thickness_profile(
+d = thickness_profile_sharp_symmetric(
     x=x,
+    Lambda=Lambda,
+    duty=duty,
     d0=d0,
     h=h,
-    sigma=sigma,
-    x0=x0,
 )
 
 f = phase_signal(
     d=d,
-    n=n_refr,
+    n_refr=n_refr,
     lam=lam,
 )
 
@@ -196,6 +226,7 @@ plt.figure(figsize=(7, 5))
 plt.plot(
     x * 1e6,
     f,
+    drawstyle="steps-mid",
     marker="o",
     markersize=3,
     linewidth=1,
@@ -203,10 +234,10 @@ plt.plot(
 
 plt.xlabel("x (µm)")
 plt.ylabel("f(x)")
-plt.title(f"Gaussian phase signal, {n_qubits} qubits")
+plt.title(f"Square wave phase signal, {n_qubits} qubits")
 plt.grid(True)
 
-save_and_show(f"gaussian_signal_{n_qubits}_qubits.png")
+save_and_show(f"squarewave_signal_{n_qubits}_qubits.png")
 
 
 # ==================================================
@@ -283,33 +314,57 @@ for number_of_layers in layer_list:
     print("number_of_layers:", number_of_layers)
     print("=" * 70)
 
-    # ----------------------------------------------
-    # Build MPS initializer circuit U_psi(L)
-    # ----------------------------------------------
+    if number_of_layers == 0:
 
-    psi_state = QuantumState.from_dense_data(
-        data=psi,
-        normalize=True,
-    )
+        # ------------------------------------------------------------
+        # Manual fix: layer 0 = target state itself.
+        #
+        # The library's own number_of_layers=0 circuit is NOT the
+        # identity (it already contains a full brick-wall of two-qubit
+        # unitaries), so U_psi(0)^dagger |psi> != |psi>. Since we want
+        # layer 0 to represent "no disentangling applied yet", we set
+        # chi_0 = psi manually instead of trusting the library here,
+        # and report zero circuit depth/size for this point.
+        # ------------------------------------------------------------
 
-    U_psi = psi_state.generate_mps_initializer_circuit(
-        number_of_layers=number_of_layers,
-    )
+        chi = psi.copy()
+        chi = chi / np.linalg.norm(chi)
 
-    # ----------------------------------------------
-    # Dagger
-    # ----------------------------------------------
+        depth_this_layer = 0
+        size_this_layer = 0
 
-    U_psi_dagger = U_psi.inverse()
+    else:
 
-    # ----------------------------------------------
-    # chi_L = U_psi(L)^dagger |psi>
-    # ----------------------------------------------
+        # ----------------------------------------------
+        # Build MPS initializer circuit U_psi(L)
+        # ----------------------------------------------
 
-    chi_state = target_state.evolve(U_psi_dagger)
+        psi_state = QuantumState.from_dense_data(
+            data=psi,
+            normalize=True,
+        )
 
-    chi = np.asarray(chi_state.data, dtype=complex)
-    chi = chi / np.linalg.norm(chi)
+        U_psi = psi_state.generate_mps_initializer_circuit(
+            number_of_layers=number_of_layers,
+        )
+
+        # ----------------------------------------------
+        # Dagger
+        # ----------------------------------------------
+
+        U_psi_dagger = U_psi.inverse()
+
+        # ----------------------------------------------
+        # chi_L = U_psi(L)^dagger |psi>
+        # ----------------------------------------------
+
+        chi_state = target_state.evolve(U_psi_dagger)
+
+        chi = np.asarray(chi_state.data, dtype=complex)
+        chi = chi / np.linalg.norm(chi)
+
+        depth_this_layer = U_psi.depth()
+        size_this_layer = U_psi.size()
 
     # ----------------------------------------------
     # Convert chi_L to Quimb MPS
@@ -324,14 +379,14 @@ for number_of_layers in layer_list:
 
     chi_bond_profile, chi_max_bond = quimb_bond_report(qmps_chi)
 
-  
+
 
     fidelity_zero = np.abs(np.vdot(zero_state, chi)) ** 2
     fidelity_zero = float(np.real(fidelity_zero))
 
-    
+
     # Quimb Schmidt values for each cut
-    
+
 
     for cut in cuts_to_plot:
         s_chi = quimb_schmidt_values(
@@ -342,14 +397,14 @@ for number_of_layers in layer_list:
 
         chi_schmidt_by_cut[cut].append(s_chi)
 
-    
+
     # Store
-    
+
 
     layers.append(number_of_layers)
     fidelity_zero_results.append(fidelity_zero)
-    circuit_depth_results.append(U_psi.depth())
-    circuit_size_results.append(U_psi.size())
+    circuit_depth_results.append(depth_this_layer)
+    circuit_size_results.append(size_this_layer)
     chi_bond_profile_results.append(chi_bond_profile)
     chi_max_bond_results.append(chi_max_bond)
 
@@ -360,8 +415,8 @@ for number_of_layers in layer_list:
     print("Fidelity chi with |000...0>:", fidelity_zero)
     print("Chi bond profile:", chi_bond_profile)
     print("Chi max bond dimension:", chi_max_bond)
-    print("Circuit depth:", U_psi.depth())
-    print("Circuit size:", U_psi.size())
+    print("Circuit depth:", depth_this_layer)
+    print("Circuit size:", size_this_layer)
 
     for cut in cuts_to_plot:
         s_chi = chi_schmidt_by_cut[cut][-1]
@@ -551,9 +606,9 @@ for cut in cuts_to_plot:
 
     plt.yscale("log")
     plt.xlabel("Number of MPS initializer layers")
-    plt.ylabel("Schmidt coefficient value")
+    plt.ylabel("Squared singular value")
     plt.title(
-        f"Quimb Schmidt coefficients vs layers\n"
+        f"Squared singular values vs layers\n"
         f"Cut {cut}: {cut} qubits | {n_qubits - cut} qubits"
     )
     plt.grid(True, which="both")

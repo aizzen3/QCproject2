@@ -16,7 +16,7 @@ from qiskit_mps_initializer.datatypes import QuantumState
 # Save folder
 # ==================================================
 
-save_dir = "squarewave_quimb_schmidt_target_chi_9q"
+save_dir = "sinc_quimb_schmidt_target_chi_9q"
 os.makedirs(save_dir, exist_ok=True)
 
 print("Plots will be saved in:", os.path.abspath(save_dir))
@@ -29,7 +29,7 @@ print("Plots will be saved in:", os.path.abspath(save_dir))
 n_qubits = 9
 Nx = 2 ** n_qubits
 
-layer_list = range(0, 21)   # only 1 to 10 layers
+layer_list = range(0, 21)
 
 quimb_cutoff = 1e-16
 plot_floor = 1e-18
@@ -38,10 +38,14 @@ T = 16e-6          # spatial window
 lam = 630e-9       # wavelength
 n_refr = 1.0
 
-Lambda = 2e-6      # square wave period
-duty = 0.50        # duty cycle
-d0 = 0.0           # baseline thickness
-h = 200e-9         # pulse height
+h = 1         # signal height
+
+sinc_scale = 4e6
+
+d0 = 0.0
+
+
+x0 = 0.0
 
 
 # ==================================================
@@ -67,29 +71,56 @@ from qiskit.quantum_info import state_fidelity
 
 
 # -----------------------------
-# Spatial grid: linspace, symmetric
+# Spatial grid: fully symmetric
 # -----------------------------
 def spatial_grid(L, Nx):
+   
 
-    return np.linspace(-L / 2, L / 2, Nx, endpoint=True)
+    dx = L / Nx
+    j = np.arange(Nx)
+
+    return (j - (Nx - 1) / 2) * dx
 
 
 # -----------------------------
-# Square wave thickness profile: sharp symmetric pulses
+# sinc thickness profile: sin(x)/x
 # -----------------------------
-def thickness_profile_sharp_symmetric(x, Lambda, duty, d0, h):
+def thickness_profile_sinc(x, h, scale=1.0, x0=0.0):
 
-    phase = (x % Lambda) / Lambda
 
-    center = duty / 2
-    u = phase - center
-    u = (u + 0.5) % 1.0 - 0.5
+    z = scale * (x - x0)
 
-    halfwidth = duty / 2
+    sinc = np.ones_like(z)
+    nonzero = np.abs(z) > 1e-14
 
-    pulse = (np.abs(u) < halfwidth).astype(float)
+    sinc[nonzero] = np.sin(z[nonzero]) / z[nonzero]
 
-    return d0 + h * pulse
+    return h * sinc
+
+
+# -----------------------------
+# Positive sinc thickness profile
+# -----------------------------
+def thickness_profile_positive_sinc(x, h, scale=1.0, x0=0.0):
+
+
+    z = scale * (x - x0)
+
+    sinc = np.ones_like(z)
+    nonzero = np.abs(z) > 1e-14
+
+    sinc[nonzero] = np.sin(z[nonzero]) / z[nonzero]
+
+    # Shift upward so minimum becomes zero
+    sinc_positive = sinc - np.min(sinc)
+
+    # Normalize between 0 and 1
+    max_val = np.max(sinc_positive)
+
+    if max_val > 0:
+        sinc_positive = sinc_positive / max_val
+
+    return h * sinc_positive
 
 
 # -----------------------------
@@ -114,8 +145,8 @@ def phi_from_f(f):
 
     if np.any(f < 0):
         raise ValueError(
-            "f contains negative values. Use a non-negative thickness "
-            "profile (e.g. thickness_profile_sharp_symmetric with d0 >= 0)."
+            "f contains negative values. Use thickness_profile_positive_sinc "
+            "instead of raw thickness_profile_sinc."
         )
 
     phi = np.sqrt(f / alpha)
@@ -152,8 +183,13 @@ def quimb_bond_report(qmps):
 
 
 def quimb_schmidt_values(qmps, cut, cutoff=1e-16):
+    
+   
+    
+
 
     qmps = qmps.copy()
+    
 
     # Quimb returns the Schmidt values across the bond.
     s = qmps.schmidt_values(cut)
@@ -181,17 +217,11 @@ def pad_to_length(arr, length):
 # Build target psi
 
 
-print("\nBuilding square-wave target state")
+print("\nBuilding Positive sinc target state")
 
 x = spatial_grid(T, Nx)
 
-d = thickness_profile_sharp_symmetric(
-    x=x,
-    Lambda=Lambda,
-    duty=duty,
-    d0=d0,
-    h=h,
-)
+d = thickness_profile_positive_sinc(x=x, h=h, scale=sinc_scale, x0=0.0)
 
 f = phase_signal(
     d=d,
@@ -226,7 +256,6 @@ plt.figure(figsize=(7, 5))
 plt.plot(
     x * 1e6,
     f,
-    drawstyle="steps-mid",
     marker="o",
     markersize=3,
     linewidth=1,
@@ -234,10 +263,10 @@ plt.plot(
 
 plt.xlabel("x (µm)")
 plt.ylabel("f(x)")
-plt.title(f"Square wave phase signal, {n_qubits} qubits")
+plt.title(f"Positive sinc phase signal, {n_qubits} qubits")
 plt.grid(True)
 
-save_and_show(f"squarewave_signal_{n_qubits}_qubits.png")
+save_and_show(f"sinc_signal_{n_qubits}_qubits.png")
 
 
 # ==================================================
@@ -577,16 +606,18 @@ for cut in cuts_to_plot:
     # Plot
     # ----------------------------------------------
 
+    # ----------------------------------------------
+    # Plot
+    # ----------------------------------------------
+
     plt.figure(figsize=(8, 5))
 
     for j in range(max_rank):
 
         y_chi = chi_matrix[:, j]
-        y_target = np.full_like(layers, s_target[j], dtype=float)
 
         # avoid zero issue on log scale
         y_chi_plot = np.maximum(y_chi, plot_floor)
-        y_target_plot = np.maximum(y_target, plot_floor)
 
         plt.plot(
             layers,
@@ -596,19 +627,11 @@ for cut in cuts_to_plot:
             label=f"chi s{j+1}",
         )
 
-        plt.plot(
-            layers,
-            y_target_plot,
-            linestyle="--",
-            linewidth=1,
-            label=f"target s{j+1}",
-        )
-
     plt.yscale("log")
     plt.xlabel("Number of MPS initializer layers")
-    plt.ylabel("Schmidt coefficient value")
+    plt.ylabel("Squared singular value")
     plt.title(
-        f"Quimb Schmidt coefficients vs layers\n"
+        f"Squared singular values vs layers\n"
         f"Cut {cut}: {cut} qubits | {n_qubits - cut} qubits"
     )
     plt.grid(True, which="both")

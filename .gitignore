@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+.DS_Store
+/runs/
+/results_*/
+/*_quimb_schmidt_target_chi_9q/
+/quimb_schmidt_target_chi_9q/
+/mps_dagger_chi_quimb_results*/
